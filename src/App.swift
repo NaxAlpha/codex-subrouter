@@ -3,10 +3,16 @@ import Foundation
 import Darwin
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var busy = false
+    private var checkInSchedule = CheckInSchedule()
+    private var checkInTask: Task<Void, Never>?
+    private var checkInMenu: NSMenu?
+    private var quittingDuringCheckIn = false
+    private let checkInPreference = "hourlyCheckIn"
+    private var checkInAccounts: CheckInAccounts { CheckInAccounts(applicationSupport: paths.applicationSupport) }
     private var observedData: Data?
     private var observedModels: Data?
     private var lastError: String?
@@ -30,14 +36,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         image?.isTemplate = true
         statusItem.button?.image = image
         statusItem.button?.imagePosition = .imageLeading
+        if let data = defaults.data(forKey: checkInPreference),
+           let schedule = try? JSONDecoder().decode(CheckInSchedule.self, from: data) {
+            checkInSchedule = schedule
+        }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, !self.busy else { return }
+                guard let self else { return }
+                if self.checkInSchedule.isDue(at: Date()) { self.startCheckIn() }
+                guard !self.busy else { return }
                 if (try? Data(contentsOf: self.configURL)) != self.observedData ||
                    (try? Data(contentsOf: self.paths.modelSettingsURL)) != self.observedModels || self.restartReminder != nil { self.refresh() }
             }
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let checkInTask else { return .terminateNow }
+        quittingDuringCheckIn = true
+        checkInTask.cancel()
+        return .terminateLater
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -131,6 +150,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item("Dismiss Error", action: #selector(dismissError)))
             menu.addItem(.separator())
         }
+        let checkIn = item("Hourly Check-in", symbol: "clock")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        submenu.delegate = self
+        checkInMenu = submenu
+        checkIn.submenu = submenu
+        populateCheckInMenu(submenu)
+        menu.addItem(checkIn)
+        menu.addItem(.separator())
+
         let open = item("Open Codex", action: #selector(openHost), symbol: "app")
         open.isEnabled = !busy
         menu.addItem(open)
@@ -147,6 +176,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quit.isEnabled = !busy
         menu.addItem(quit)
         statusItem.menu = menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === checkInMenu { populateCheckInMenu(menu) }
+    }
+
+    private func populateCheckInMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let accounts = checkInAccounts.load() ?? []
+        let enabled = checkInSchedule.nextRun != nil
+        let toggle = item("Send ‘hi’ Every Hour", action: #selector(toggleCheckIn))
+        toggle.state = enabled ? .on : .off
+        toggle.isEnabled = enabled || !accounts.isEmpty
+        menu.addItem(toggle)
+        let run = item("Send ‘hi’ Now", action: #selector(runCheckInNow))
+        run.isEnabled = checkInTask == nil && (enabled || !accounts.isEmpty)
+        menu.addItem(run)
+        menu.addItem(.separator())
+
+        let next: String
+        if checkInTask != nil { next = "Check-in running…" }
+        else if let date = checkInSchedule.nextRun { next = "Next run: \(formatCheckInDate(date))" }
+        else { next = "Hourly schedule off" }
+        menu.addItem(item(next))
+
+        let ids = enabled ? checkInSchedule.accountIDs : accounts.map(\.id)
+        if ids.isEmpty { menu.addItem(item("No managed accounts found in CodexBar")) }
+        for (index, id) in ids.enumerated() {
+            let account = accounts.first(where: { $0.id == id })
+            let label = account?.label ?? "Account \(index + 1)"
+            let status: String
+            if account == nil { status = "Unavailable in CodexBar" }
+            else if let result = checkInSchedule.results[id] {
+                status = "\(result.status.title) · \(formatCheckInDate(result.date))"
+            } else { status = "No check-in yet" }
+            menu.addItem(item("\(label) — \(status)"))
+        }
+    }
+
+    private func formatCheckInDate(_ date: Date) -> String {
+        DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+    }
+
+    @objc private func toggleCheckIn() {
+        if checkInSchedule.nextRun != nil {
+            checkInSchedule.nextRun = nil
+        } else {
+            guard let ids = checkInAccounts.load()?.map(\.id), !ids.isEmpty else { return }
+            checkInSchedule.enable(for: ids, at: Date())
+        }
+        saveCheckIn()
+    }
+
+    @objc private func runCheckInNow() { startCheckIn() }
+
+    private func saveCheckIn() {
+        if let data = try? JSONEncoder().encode(checkInSchedule) { defaults.set(data, forKey: checkInPreference) }
+        if let menu = checkInMenu { populateCheckInMenu(menu) }
+    }
+
+    private func startCheckIn() {
+        guard checkInTask == nil else { return }
+        let accounts = checkInAccounts
+        let ids = checkInSchedule.nextRun == nil ? accounts.load()?.map(\.id) ?? [] : checkInSchedule.accountIDs
+        guard !ids.isEmpty else { return }
+        checkInSchedule.begin(at: Date())
+        let installation = try? host()
+        checkInTask = Task {
+            defer {
+                checkInTask = nil
+                if quittingDuringCheckIn { NSApp.reply(toApplicationShouldTerminate: true) }
+                else { saveCheckIn() }
+            }
+            for id in ids {
+                guard !Task.isCancelled else { break }
+                let status: CheckInResult.Status?
+                if let installation {
+                    let work = Task.detached(priority: .utility) {
+                        CheckInRunner.run(accountID: id, accounts: accounts, using: installation)
+                    }
+                    status = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+                } else {
+                    status = .desktopUnavailable
+                }
+                if let status {
+                    checkInSchedule.results[id] = CheckInResult(status: status, date: Date())
+                    saveCheckIn()
+                }
+            }
+        }
+        saveCheckIn()
     }
 
     private func rememberSelection(_ config: ConfigDocument) throws {

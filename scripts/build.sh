@@ -15,7 +15,7 @@ mkdir -p "$destination/Contents/MacOS" "$destination/Contents/Resources"
 xcrun swiftc -swift-version 5 -target "$build_arch-apple-macos14.0" -O \
   -module-cache-path "$build_temp/modules" -debug-prefix-map "$repo_root=." -framework AppKit \
   "$source_dir/Core.swift" "$source_dir/Settings.swift" "$source_dir/HostDiscovery.swift" \
-  "$source_dir/App.swift" "$source_dir/Tests.swift" \
+  "$source_dir/HourlyCheckIn.swift" "$source_dir/App.swift" "$source_dir/Tests.swift" \
   -o "$destination/Contents/MacOS/CodexSubRouter"
 cp "$source_dir/Info.plist" "$destination/Contents/Info.plist"
 if [[ -n ${APP_BUNDLE_ID:-} ]]; then

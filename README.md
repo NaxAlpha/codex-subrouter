@@ -4,7 +4,7 @@ Codex SubRouter is a macOS menu-bar app that switches Codex Desktop between your
 **ChatGPT subscription** and **OpenRouter**. It remembers one model per route,
 uses your existing Codex home, and lets you restart Codex when you're ready.
 
-[Quick start](#quick-start) · [OpenRouter setup](#set-up-openrouter-for-desktop) ·
+[Quick start](#quick-start) · [Hourly check-ins](#hourly-check-ins) · [OpenRouter setup](#set-up-openrouter-for-desktop) ·
 [Setup for agents](#setup-for-agents) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
@@ -56,6 +56,27 @@ with your subscription so you have an existing user-level `config.toml`.
 Use the same Codex home for the helper, the configuration steps, and the
 desktop app. If you use `CODEX_HOME`, follow the
 [custom home instructions](#custom-codex-home).
+
+## Hourly check-ins
+
+In SubRouter’s menu, open **Hourly Check-in**. Choose **Send ‘hi’ Every Hour**
+to enable the schedule for the accounts currently saved as managed accounts in
+CodexBar. This is off by default. **Send ‘hi’ Now** does a one-time run and, if
+the schedule is enabled, moves the next run to one hour later. The menu shows
+the next run and each account’s last result and time. Turn the schedule off
+and back on to include newly added managed accounts.
+
+Each check-in sends the literal prompt `hi` to the signed Codex CLI bundled
+with the OpenAI desktop app, using the account’s own Codex home. Each prompt
+uses that account’s Codex allowance. The account’s native ChatGPT login and
+workspace must match the CodexBar entry. If they don’t, reauthenticate that
+managed account in CodexBar and choose the intended workspace. CodexBar
+system-only accounts and advanced profile-home entries are outside this
+feature’s scope.
+
+SubRouter must be running. After a long sleep or an app restart, at most one
+overdue round runs. You can add SubRouter to macOS Login Items to have it start
+when you sign in.
 
 ## Set up OpenRouter for Desktop
 

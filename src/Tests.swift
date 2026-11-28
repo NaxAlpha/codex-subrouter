@@ -273,7 +273,77 @@ func runSelfTests() throws {
     let environment = validationEnvironment(["PATH": "/usr/bin", "HOME": fakeHome.path, "LANG": "C", "CODEX_HOME": "old-home", "OPENAI_API_KEY": "not-a-real-key", "UNRELATED_SETTING": "ignored"], codexHome: alternate)
     try expect(environment["OPENAI_API_KEY"] == nil && environment["UNRELATED_SETTING"] == nil, "Validator inherited unrelated environment values")
     try expect(environment["CODEX_HOME"] == alternate.path && environment["HOME"] == fakeHome.path, "Validator environment paths are incorrect")
-    print("Passed \(count) configuration, model, path, import, backup, and restart-reminder checks.")
+    let managedRoot = directory.appendingPathComponent("CodexBar/managed-codex-homes", isDirectory: true)
+    let managedHome = managedRoot.appendingPathComponent("test-managed", isDirectory: true)
+    let registry = managedRoot.deletingLastPathComponent().appendingPathComponent("managed-codex-accounts.json")
+    let auth = managedHome.appendingPathComponent("auth.json")
+    let id = UUID()
+    let account: [String: String] = [
+        "id": id.uuidString, "email": "account@example.test",
+        "workspaceAccountID": "expected-workspace", "managedHomePath": managedHome.path,
+    ]
+    let manager = FileManager.default
+    try manager.createDirectory(at: managedHome, withIntermediateDirectories: true)
+    try JSONSerialization.data(withJSONObject: ["accounts": [account]]).write(to: registry)
+    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: registry.path)
+    let accounts = CheckInAccounts(applicationSupport: directory)
+    guard let managedAccount = accounts.load()?.first else { throw SwitcherError.message("Managed accounts could not be discovered.") }
+    try expect(managedAccount.id == id, "CodexBar discovery dropped the selected UUID")
+
+    let identity = Data(#"{"email":"Account@example.test"}"#.utf8).base64EncodedString()
+    try JSONSerialization.data(withJSONObject: [
+        "auth_mode": "chatgpt",
+        "tokens": ["id_token": "header.\(identity).signature", "account_id": "expected-workspace"],
+    ]).write(to: auth)
+    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auth.path)
+    try expect(accounts.checkedHome(for: managedAccount).0?.path == managedHome.resolvingSymlinksInPath().path,
+               "A valid native ChatGPT workspace was rejected")
+
+    let wrongWorkspace = CheckInAccount(id: id, email: managedAccount.email, workspaceAccountID: "other-workspace",
+                                       workspaceLabel: nil, managedHomePath: managedHome.path)
+    try expect(accounts.checkedHome(for: wrongWorkspace).1 == .workspaceMismatch, "A different CLI workspace was accepted")
+    let wrongOwner = CheckInAccount(id: id, email: "different@example.test", workspaceAccountID: managedAccount.workspaceAccountID,
+                                   workspaceLabel: nil, managedHomePath: managedHome.path)
+    try expect(accounts.checkedHome(for: wrongOwner).1 == .workspaceMismatch, "A different ChatGPT login was accepted")
+    try manager.moveItem(at: auth, to: managedHome.appendingPathComponent("native-auth.json"))
+    try manager.createSymbolicLink(atPath: auth.path, withDestinationPath: "native-auth.json")
+    try expect(accounts.checkedHome(for: managedAccount).0 == nil, "An auth symlink was followed")
+
+    var schedule = CheckInSchedule()
+    let now = Date(timeIntervalSince1970: 1_000)
+    try expect(!schedule.isDue(at: now), "Hourly check-ins were enabled by default")
+    schedule.enable(for: [id], at: now)
+    try expect(!schedule.isDue(at: now.addingTimeInterval(3599)), "The first check-in runs before one hour")
+    try expect(schedule.isDue(at: now.addingTimeInterval(3600)), "The first check-in slips past one hour")
+    let woke = now.addingTimeInterval(20_000)
+    schedule.begin(at: woke)
+    let savedSchedule = try JSONDecoder().decode(CheckInSchedule.self, from: JSONEncoder().encode(schedule))
+    try expect(savedSchedule.accountIDs == [id] && savedSchedule.nextRun == woke.addingTimeInterval(3600),
+               "The schedule did not survive a relaunch or tried to catch up missed runs")
+    schedule.nextRun = nil
+    schedule.begin(at: woke)
+    try expect(schedule.nextRun == nil, "A manual check-in enabled the schedule")
+
+    let cli = directory.appendingPathComponent("fake-codex")
+    let fakeCLI = #"""
+    #!/bin/sh
+    test "$1" = exec && test "$2" = --json && test "$3" = --ephemeral || exit 1
+    test "${CODEX_HOME##*/}" = test-managed && test ! -e ./config.toml || exit 2
+    test -z "${OPENAI_API_KEY:-}${CODEX_API_KEY:-}${CODEX_ACCESS_TOKEN:-}" || exit 3
+    for last; do :; done
+    test "$last" = hi || exit 4
+    printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.completed"}'
+    """#
+    try Data(fakeCLI.utf8).write(to: cli)
+    try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    try expect(CheckInRunner.execute(cli, home: managedHome) == .succeeded, "The check-in did not use the scoped Codex exec invocation")
+    try expect(CheckInRunner.classify(exitCode: 0, output: Data()) == .failed, "An empty response was reported as success")
+    try expect(CheckInRunner.classify(exitCode: 1, output: Data("429 Too Many Requests".utf8)) == .rateLimited,
+               "A rate limit was not reported")
+    try Data("#!/bin/sh\nwhile :; do :; done\n".utf8).write(to: cli)
+    try expect(CheckInRunner.execute(cli, home: managedHome, timeout: 0.05) == .timedOut, "A hung check-in was not terminated")
+
+    print("Passed \(count) self-test checks.")
 }
 
 private func runChmod(_ arguments: [String]) throws {
