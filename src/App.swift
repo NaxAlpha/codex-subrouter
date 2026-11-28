@@ -9,7 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var busy = false
     private var checkInSchedule = CheckInSchedule()
     private var checkInTask: Task<Void, Never>?
-    private var checkInMenu: NSMenu?
+    private let checkInMenu = NSMenu()
+    private var pendingCheckIns: Set<UUID> = []
     private var quittingDuringCheckIn = false
     private let checkInPreference = "hourlyCheckIn"
     private var checkInAccounts: CheckInAccounts { CheckInAccounts(applicationSupport: paths.applicationSupport) }
@@ -40,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let schedule = try? JSONDecoder().decode(CheckInSchedule.self, from: data) {
             checkInSchedule = schedule
         }
+        configureCheckInMenu()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -151,12 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         let checkIn = item("Hourly Check-in", symbol: "clock")
-        let submenu = NSMenu()
-        submenu.autoenablesItems = false
-        submenu.delegate = self
-        checkInMenu = submenu
-        checkIn.submenu = submenu
-        populateCheckInMenu(submenu)
+        checkIn.submenu = checkInMenu
         menu.addItem(checkIn)
         menu.addItem(.separator())
 
@@ -178,40 +175,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        if menu === checkInMenu { populateCheckInMenu(menu) }
+    private func configureCheckInMenu() {
+        checkInMenu.autoenablesItems = false
+        checkInMenu.delegate = self
+        checkInMenu.addItem(item("Send ‘hi’ Every Hour", action: #selector(toggleCheckIn(_:))))
+        checkInMenu.addItem(item("Send ‘hi’ Now", action: #selector(runCheckInNow(_:))))
+        checkInMenu.addItem(.separator())
+        checkInMenu.addItem(item(""))
+        updateCheckInMenu()
     }
 
-    private func populateCheckInMenu(_ menu: NSMenu) {
-        menu.removeAllItems()
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === checkInMenu { updateCheckInMenu() }
+    }
+
+    private func updateCheckInMenu() {
         let accounts = checkInAccounts.load() ?? []
         let enabled = checkInSchedule.nextRun != nil
-        let toggle = item("Send ‘hi’ Every Hour", action: #selector(toggleCheckIn))
+        let toggle = checkInMenu.items[0]
         toggle.state = enabled ? .on : .off
         toggle.isEnabled = enabled || !accounts.isEmpty
-        menu.addItem(toggle)
-        let run = item("Send ‘hi’ Now", action: #selector(runCheckInNow))
-        run.isEnabled = checkInTask == nil && (enabled || !accounts.isEmpty)
-        menu.addItem(run)
-        menu.addItem(.separator())
+        checkInMenu.items[1].isEnabled = checkInTask == nil && (enabled || !accounts.isEmpty)
 
-        let next: String
-        if checkInTask != nil { next = "Check-in running…" }
-        else if let date = checkInSchedule.nextRun { next = "Next run: \(formatCheckInDate(date))" }
-        else { next = "Hourly schedule off" }
-        menu.addItem(item(next))
+        let summary = checkInMenu.items[3]
+        if checkInTask != nil { summary.title = "Check-in running…" }
+        else if let date = checkInSchedule.nextRun { summary.title = "Next run: \(formatCheckInDate(date))" }
+        else { summary.title = "Hourly schedule off" }
+        summary.isEnabled = false
 
         let ids = enabled ? checkInSchedule.accountIDs : accounts.map(\.id)
-        if ids.isEmpty { menu.addItem(item("No managed accounts found in CodexBar")) }
-        for (index, id) in ids.enumerated() {
+        var rows = ids.enumerated().map { index, id in
             let account = accounts.first(where: { $0.id == id })
             let label = account?.label ?? "Account \(index + 1)"
             let status: String
-            if account == nil { status = "Unavailable in CodexBar" }
+            if pendingCheckIns.contains(id) { status = "Check-in in progress…" }
+            else if account == nil { status = "Unavailable in CodexBar" }
             else if let result = checkInSchedule.results[id] {
                 status = "\(result.status.title) · \(formatCheckInDate(result.date))"
             } else { status = "No check-in yet" }
-            menu.addItem(item("\(label) — \(status)"))
+            return "\(label) — \(status)"
+        }
+        if rows.isEmpty { rows = ["No managed accounts found in CodexBar"] }
+        // AppKit can refresh a tracked submenu before it delivers the selected action.
+        // Keep existing menu items alive so that refreshes cannot discard that selection.
+        while checkInMenu.items.count > rows.count + 4 {
+            checkInMenu.removeItem(at: checkInMenu.items.count - 1)
+        }
+        for (offset, title) in rows.enumerated() {
+            let index = offset + 4
+            if index == checkInMenu.items.count { checkInMenu.addItem(item(title)) }
+            else { checkInMenu.items[index].title = title }
+            checkInMenu.items[index].isEnabled = false
         }
     }
 
@@ -219,7 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
     }
 
-    @objc private func toggleCheckIn() {
+    @objc private func toggleCheckIn(_ sender: NSMenuItem) {
         if checkInSchedule.nextRun != nil {
             checkInSchedule.nextRun = nil
         } else {
@@ -229,11 +243,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         saveCheckIn()
     }
 
-    @objc private func runCheckInNow() { startCheckIn() }
+    @objc private func runCheckInNow(_ sender: NSMenuItem) { startCheckIn() }
 
     private func saveCheckIn() {
         if let data = try? JSONEncoder().encode(checkInSchedule) { defaults.set(data, forKey: checkInPreference) }
-        if let menu = checkInMenu { populateCheckInMenu(menu) }
+        updateCheckInMenu()
     }
 
     private func startCheckIn() {
@@ -242,13 +256,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ids = checkInSchedule.nextRun == nil ? accounts.load()?.map(\.id) ?? [] : checkInSchedule.accountIDs
         guard !ids.isEmpty else { return }
         checkInSchedule.begin(at: Date())
-        let installation = try? host()
+        pendingCheckIns = Set(ids)
+        let candidates = desktopCandidates()
         checkInTask = Task {
             defer {
+                pendingCheckIns.removeAll()
                 checkInTask = nil
                 if quittingDuringCheckIn { NSApp.reply(toApplicationShouldTerminate: true) }
                 else { saveCheckIn() }
             }
+            let installation = await Task.detached(priority: .utility) {
+                try? discoverHost(in: candidates)
+            }.value
             for id in ids {
                 guard !Task.isCancelled else { break }
                 let status: CheckInResult.Status?
@@ -260,6 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     status = .desktopUnavailable
                 }
+                pendingCheckIns.remove(id)
                 if let status {
                     checkInSchedule.results[id] = CheckInResult(status: status, date: Date())
                     saveCheckIn()
